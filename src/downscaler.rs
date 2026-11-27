@@ -9,36 +9,49 @@ pub struct Downscaler {
     device_context: ID3D11DeviceContext,
     shader: ID3D11ComputeShader,
     sampler: ID3D11SamplerState,
-    output_texture: ID3D11Texture2D,
-    output_view: ID3D11UnorderedAccessView,
-    resolution: (u32, u32),
 }
 
 impl Downscaler {
-    pub fn new(
-        device: ID3D11Device,
-        device_context: ID3D11DeviceContext,
-        format: DXGI_FORMAT,
-        resolution: (u32, u32),
-    ) -> Result<Self> {
-        let output_texture = create_output_texture(&device, format, resolution)?;
-        let output_view = create_unordered_access_view(&device, &output_texture)?;
+    pub fn new(device: ID3D11Device, device_context: ID3D11DeviceContext) -> Result<Self> {
         Ok(Self {
             device_context,
             shader: create_shader(&device)?,
             sampler: create_sampler(&device)?,
-            output_texture,
-            output_view,
-            resolution,
             device,
         })
     }
 
-    /// `target_resolution` must be equal to the size of `output_view`.
+    /// `format` must be `float4`-compatible.
+    pub fn create_output(
+        &self,
+        format: DXGI_FORMAT,
+        resolution: (u32, u32),
+    ) -> Result<DownscaleOutput> {
+        let texture = create_output_texture(&self.device, format, resolution)?;
+        let view = create_unordered_access_view(&self.device, &texture)?;
+        Ok(DownscaleOutput {
+            texture,
+            view,
+            resolution,
+        })
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    pub fn device_context(&self) -> &ID3D11DeviceContext {
+        &self.device_context
+    }
+
     /// `input_texture` must have a `float4`-compatible format that
     /// can be implicitly converted to the output format.
-    pub fn downscale(&self, input_texture: &ID3D11Texture2D) -> Result<&ID3D11Texture2D> {
-        let (width, height) = self.resolution;
+    pub fn downscale(
+        &self,
+        input_texture: &ID3D11Texture2D,
+        output: &DownscaleOutput,
+    ) -> Result<()> {
+        let (width, height) = output.resolution;
         debug!("Downscaling texture to {width}x{height}");
 
         unsafe {
@@ -49,10 +62,22 @@ impl Downscaler {
             ctx.CSSetShader(&self.shader, None);
             ctx.CSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             ctx.CSSetShaderResources(0, Some(&[Some(input_view)]));
-            ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(self.output_view.clone())), None);
+            ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(output.view.clone())), None);
             ctx.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
         }
-        Ok(&self.output_texture)
+        Ok(())
+    }
+}
+
+pub struct DownscaleOutput {
+    texture: ID3D11Texture2D,
+    view: ID3D11UnorderedAccessView,
+    resolution: (u32, u32),
+}
+
+impl DownscaleOutput {
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
     }
 }
 

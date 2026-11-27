@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 // TODO: rewrite windows_capture so it does not depend on rayon to reduce the number of (unused) dependencies
 use windows_capture::{dxgi_duplication_api::DxgiDuplicationApi, monitor::Monitor};
 
-use downscaler::Downscaler;
+use downscaler::{DownscaleOutput, Downscaler};
 use encoder::Encoder;
 use util::{FrameRateLimiter, SyncQueue};
 
@@ -36,8 +36,8 @@ pub fn capture(
     });
     // First NUM_BUFFERS buffers are uninitialized.
     for _ in 0..NUM_BUFFERS {
-        let output = queue.pop().map_err(|_| Error::ChannelDisconnected)?;
-        queue.push(output).map_err(|_| Error::ChannelDisconnected)?;
+        let output = queue.pop()?;
+        queue.push(output)?;
     }
     Ok(Iter {
         handle: Some(handle),
@@ -69,7 +69,7 @@ const NUM_BUFFERS: usize = 1;
 
 fn run_encoder(
     mut duplication: DxgiDuplicationApi,
-    mut queue: SyncQueue<AsyncBitStream>,
+    mut queue: SyncQueue<(DownscaleOutput, AsyncBitStream)>,
     resolution: (u32, u32),
     frame_rate: u32,
     bitrate: u32,
@@ -78,46 +78,39 @@ fn run_encoder(
 
     let device = duplication.device();
     let mut encoder = Encoder::new(device, resolution, frame_rate, bitrate)?;
-    let downscaler = Downscaler::new(
-        device.clone(),
-        duplication.device_context().clone(),
-        DXGI_FORMAT_B8G8R8A8_UNORM,
-        resolution,
-    )?;
+    let downscaler = Downscaler::new(device.clone(), duplication.device_context().clone())?;
     for _ in 0..NUM_BUFFERS {
-        queue
-            .push(encoder.create_output_buffer()?)
-            .map_err(|_| Error::ChannelDisconnected)?;
+        let downscaled = downscaler.create_output(DXGI_FORMAT_B8G8R8A8_UNORM, resolution)?;
+        let buffer = encoder.create_output_buffer()?;
+        queue.push((downscaled, buffer))?;
     }
     let mut frame_rate_limiter = FrameRateLimiter::new(frame_rate);
     for i in 0.. {
-        let output_buffer = queue.pop().map_err(|_| Error::ChannelDisconnected)?;
+        let (downscaled, output_buffer) = queue.pop()?;
         frame_rate_limiter.step();
         let frame = duplication.acquire_next_frame(u32::MAX)?;
-        let downscaled_texture = downscaler.downscale(frame.texture())?;
+        downscaler.downscale(frame.texture(), &downscaled)?;
         encoder.encode(
             i,
             NVencBufferFormat::ARGB,
-            downscaled_texture,
+            downscaled.texture(),
             &output_buffer,
         )?;
-        queue
-            .push(output_buffer)
-            .map_err(|_| Error::ChannelDisconnected)?;
+        queue.push((downscaled, output_buffer))?;
     }
     Ok(())
 }
 
 struct Iter {
     handle: Option<JoinHandle<Result<(), Error>>>,
-    queue: SyncQueue<AsyncBitStream>,
+    queue: SyncQueue<(DownscaleOutput, AsyncBitStream)>,
 }
 
 impl Iterator for Iter {
     type Item = Result<(Vec<u8>, bool), Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let Ok(output) = self.queue.pop() else {
+        let Ok((downscaled, output)) = self.queue.pop() else {
             return None;
         };
         let before_lock = Instant::now();
@@ -139,7 +132,7 @@ impl Iterator for Iter {
             }
             Err(err) => Err(err.into()),
         };
-        if let Err(_) = self.queue.push(output) {
+        if let Err(_) = self.queue.push((downscaled, output)) {
             warn!("Encoder thread exited");
             return None;
         }
