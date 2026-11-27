@@ -26,6 +26,7 @@ const NUM_FRAMES: usize = 300;
 // TODO: frame-rate limiter
 // TODO: test with multiple downscale output textures
 // TODO: test without console writes every frame as that can be a bottleneck on Windows
+// TODO: test async vs sync encoding
 
 struct Queries {
     disjoint: ID3D11Query,
