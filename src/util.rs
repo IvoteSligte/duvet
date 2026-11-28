@@ -63,24 +63,29 @@ impl FrameRateLimiter {
     }
 
     /// Sleeps for an adaptive amount of time if the frame rate is higher than the target frame rate.
-    pub fn step(&mut self) {
-        const STEP_SIZE: Duration = Duration::from_micros(100);
-
+    pub fn tick(&mut self) {
         self.fps.tick();
         let frame_rate = self.fps.avg();
         debug!(
             "FPS: {:.1}, sleep duration: {:?}",
             frame_rate, self.sleep_duration
         );
-
-        if frame_rate > self.target_frame_rate as f64 {
-            self.sleep_duration += STEP_SIZE;
+        let target_frame_rate = self.target_frame_rate as f64;
+        // Make small adjustments when the framerate is at most 10% higher than the target,
+        // otherwise use large steps.
+        let step_size = if frame_rate >= target_frame_rate && frame_rate < target_frame_rate * 1.1 {
+            Duration::from_micros(10)
+        } else {
+            Duration::from_micros(100)
+        };
+        if frame_rate > target_frame_rate {
+            self.sleep_duration += step_size;
             std::thread::sleep(self.sleep_duration);
-        } else if self.sleep_duration < STEP_SIZE {
+        } else if self.sleep_duration < step_size {
             // Ensure sleep duration does not go below zero
             self.sleep_duration = Duration::ZERO;
         } else if self.sleep_duration > Duration::ZERO {
-            self.sleep_duration -= STEP_SIZE;
+            self.sleep_duration -= step_size;
         }
     }
 }

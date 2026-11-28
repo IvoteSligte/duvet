@@ -1,4 +1,4 @@
-use ::nvenc::{
+use nvenc::{
     bitstream::AsyncBitStream,
     encoder::Encoder as NVencEncoder,
     session::{InitParams, NeedsConfig, Session},

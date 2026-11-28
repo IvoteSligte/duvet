@@ -36,14 +36,6 @@ impl Downscaler {
         })
     }
 
-    pub fn device(&self) -> &ID3D11Device {
-        &self.device
-    }
-
-    pub fn device_context(&self) -> &ID3D11DeviceContext {
-        &self.device_context
-    }
-
     /// `input_texture` must have a `float4`-compatible format that
     /// can be implicitly converted to the output format.
     pub fn downscale(
