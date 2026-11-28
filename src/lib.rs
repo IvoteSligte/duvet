@@ -117,32 +117,36 @@ pub fn capture(
     Ok(Iter {
         encoder_thread_handle: Some(encoder_thread_handle),
         reader_thread_handle: Some(reader_thread_handle),
-        receiver: output_receiver,
+        receiver: Some(output_receiver),
     })
 }
 
 struct Iter {
     encoder_thread_handle: Option<thread::JoinHandle<Result<(), Error>>>,
     reader_thread_handle: Option<thread::JoinHandle<Result<(), Error>>>,
-    receiver: mpsc::Receiver<Output>,
+    receiver: Option<mpsc::Receiver<Output>>,
 }
 
 impl Iterator for Iter {
     type Item = Output;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.receiver.recv().ok()
+        self.receiver.as_mut().unwrap().recv().ok()
     }
 }
 
 impl Drop for Iter {
     fn drop(&mut self) {
+        info!("Joining encoder and reader threads");
+        // Drop receiver first to that the other threads exit automatically,
+        // emitting Error::ChannelDisconnected.
+        self.receiver.take().unwrap();
         match join_thread(self.encoder_thread_handle.take().unwrap()) {
-            Ok(()) => {}
+            Ok(()) | Err(Error::ChannelDisconnected) => {}
             Err(err) => error!("The encoder thread raised an error: {err}"),
         }
         match join_thread(self.reader_thread_handle.take().unwrap()) {
-            Ok(()) => {}
+            Ok(()) | Err(Error::ChannelDisconnected) => {}
             Err(err) => error!("The reader thread raised an error: {err}"),
         }
     }

@@ -1,81 +1,27 @@
 use std::time::Instant;
 
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-// TODO: rewrite windows_capture so it does not depend on rayon to reduce the number of (unused) dependencies
-use nvenc::sys::enums::NVencBufferFormat;
-use windows_capture::{dxgi_duplication_api::DxgiDuplicationApi, monitor::Monitor};
-
-use downscaler::Downscaler;
-use encoder::Encoder;
-use util::{FrameRateLimiter, SyncQueue};
-
-mod downscaler;
-mod encoder;
-mod error;
-mod util;
-
-pub use error::Error;
+use duvet::Error;
 
 const RESOLUTION: (u32, u32) = (1920, 1080);
 const BITRATE: u32 = 8_000_000;
 const FRAME_RATE: u32 = 50;
-const NUM_BUFFERS: usize = 3;
 const NUM_FRAMES: usize = 300;
 
-// TODO: test async vs sync encoding
-
 fn main() -> Result<(), Error> {
-    let monitor = Monitor::primary()?;
-    let mut frame_rate_limiter = FrameRateLimiter::new(FRAME_RATE);
-    let mut duplication = DxgiDuplicationApi::new(monitor)?;
-    let downscaler = Downscaler::new(
-        duplication.device().clone(),
-        duplication.device_context().clone(),
-    )?;
-    let downscaled = downscaler.create_output(DXGI_FORMAT_B8G8R8A8_UNORM, RESOLUTION)?;
-    let mut encoder = Encoder::new(duplication.device(), RESOLUTION, FRAME_RATE, BITRATE)?;
-    let (mut queue, mut queue2) = SyncQueue::new(NUM_BUFFERS);
-    for _ in 0..NUM_BUFFERS {
-        queue2.push(encoder.create_output_buffer()?)?;
-    }
-    let handle = std::thread::spawn(move || -> Result<(), Error> {
-        let mut queue = queue2;
-        for i in 0..NUM_FRAMES {
-            let output_buffer = queue.pop()?;
-            let lock = output_buffer.try_lock()?;
-            let encoded_bytes = lock.as_slice().to_vec();
-            drop(lock);
-            queue.push(output_buffer)?;
-            println!("Frame {i} encoded to {} bytes", encoded_bytes.len());
-        }
-        Ok(())
-    });
+    let video = duvet::capture(RESOLUTION, FRAME_RATE, BITRATE)?;
     let start_instant = Instant::now();
     let mut prev_instant = Instant::now();
-    for i in 0..NUM_FRAMES {
-        frame_rate_limiter.tick();
-        let frame = duplication.acquire_next_frame(u32::MAX)?;
-        downscaler.downscale(frame.texture(), &downscaled)?;
-        let output_buffer = queue.pop()?;
-        encoder.encode(
-            i,
-            NVencBufferFormat::ARGB,
-            downscaled.texture(),
-            &output_buffer,
-        )?;
-        queue.push(output_buffer)?;
+    for (i, frame_result) in video.take(NUM_FRAMES).enumerate() {
+        let (encoded_bytes, is_keyframe) = frame_result?;
         let now = Instant::now();
         println!(
-            "Frame {i} at {:?} with {:?} since previous frame",
+            "Frame {i} at {:?} with {:?} since previous frame encoded to {} bytes (is keyframe: {})",
             now - start_instant,
-            now - prev_instant
+            now - prev_instant,
+            encoded_bytes.len(),
+            is_keyframe,
         );
         prev_instant = now;
-    }
-    match handle.join() {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => return Err(err),
-        Err(join_err) => std::panic::resume_unwind(join_err),
     }
     println!(
         "Average FPS: {:.1}",
