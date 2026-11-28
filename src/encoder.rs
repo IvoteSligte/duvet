@@ -103,3 +103,9 @@ impl Encoder {
         Ok(())
     }
 }
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        let _ = self.inner.end_encode();
+    }
+}

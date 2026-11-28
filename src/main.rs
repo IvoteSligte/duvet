@@ -4,7 +4,7 @@ use duvet::Error;
 
 const RESOLUTION: (u32, u32) = (1920, 1080);
 const BITRATE: u32 = 8_000_000;
-const FRAME_RATE: u32 = 50;
+const FRAME_RATE: u32 = 500;
 const NUM_FRAMES: usize = 300;
 
 fn main() -> Result<(), Error> {

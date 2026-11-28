@@ -1,4 +1,6 @@
 use nvenc::sys::result::{AsyncNVencError, NVencError};
+use windows_capture::capture::CaptureControlError;
+use windows_capture::capture::GraphicsCaptureApiError;
 
 use std::sync::mpsc::{RecvError, SendError};
 
@@ -20,7 +22,10 @@ pub enum Error {
     ChannelDisconnected,
 
     #[error(transparent)]
-    DxgiDuplication(#[from] windows_capture::dxgi_duplication_api::Error),
+    Wgc(GraphicsCaptureApiError<!>),
+
+    #[error("Error encountered while controlling capture")]
+    CaptureControl(CaptureControlError<!>),
 
     #[error(transparent)]
     Monitor(#[from] windows_capture::monitor::Error),
@@ -45,5 +50,45 @@ impl<T> From<SendError<T>> for Error {
 impl From<RecvError> for Error {
     fn from(_value: RecvError) -> Self {
         Self::ChannelDisconnected
+    }
+}
+
+impl From<GraphicsCaptureApiError<Error>> for Error {
+    fn from(value: GraphicsCaptureApiError<Error>) -> Self {
+        // Not doing 'use GraphicsCaptureApiError::*' because it is ambiguous.
+        use GraphicsCaptureApiError as G;
+        Self::Wgc(match value {
+            // Need to create a new GraphicsCaptureApiError<()> to get rid of the <Error> generic param.
+            G::FailedToJoinThread => G::FailedToJoinThread,
+            G::FailedToInitWinRT => G::FailedToInitWinRT,
+            G::FailedToCreateDispatcherQueueController => {
+                G::FailedToCreateDispatcherQueueController
+            }
+            G::FailedToShutdownDispatcherQueue => G::FailedToShutdownDispatcherQueue,
+            G::FailedToSetDispatcherQueueCompletedHandler => {
+                G::FailedToSetDispatcherQueueCompletedHandler
+            }
+            G::FailedToRunMessageLoop => G::FailedToRunMessageLoop,
+            G::FailedToStartCaptureThread => G::FailedToStartCaptureThread,
+            G::ItemConvertFailed => G::ItemConvertFailed,
+            G::DirectXError(err) => G::DirectXError(err),
+            G::GraphicsCaptureApiError(err) => G::GraphicsCaptureApiError(err),
+            G::NewHandlerError(err) => return err,
+            G::FrameHandlerError(err) => return err,
+        })
+    }
+}
+
+impl From<CaptureControlError<Error>> for Error {
+    fn from(value: CaptureControlError<Error>) -> Self {
+        use CaptureControlError::*;
+        Self::CaptureControl(match value {
+            // Need to create a new CaptureControlError<()> to get rid of the <Error> generic param.
+            FailedToJoinThread => FailedToJoinThread,
+            ThreadHandleIsTaken => ThreadHandleIsTaken,
+            FailedToPostThreadMessage => FailedToPostThreadMessage,
+            StoppedHandlerError(err) => return err,
+            GraphicsCaptureApiError(err) => return err.into(),
+        })
     }
 }

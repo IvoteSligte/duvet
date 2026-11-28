@@ -1,14 +1,23 @@
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use nvenc::bitstream::AsyncBitStream;
 use nvenc::sys::enums::{NVencBufferFormat, NVencPicType};
 use tracing::{debug, error, info, warn};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 // TODO: rewrite windows_capture so it does not depend on rayon to reduce the number of (unused) dependencies
-use windows_capture::{dxgi_duplication_api::DxgiDuplicationApi, monitor::Monitor};
+use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
+use windows_capture::frame::Frame;
+use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::monitor::Monitor;
+use windows_capture::settings::{
+    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+};
 
-use downscaler::Downscaler;
+use downscaler::{DownscaleOutput, Downscaler};
 use encoder::Encoder;
 use util::{FrameRateLimiter, SyncQueue};
 
@@ -19,12 +28,130 @@ mod util;
 
 pub use error::Error;
 
+// TODO: modify windows_capture to use FramePool::CreateFreeStanding
+
 // NOTE: cursor movements also generate frames, should these frames be ignored? since they bloat the FPS
 // can also be resolved by disabling the cursor and drawing it manually...
 
 const NUM_BUFFERS: usize = 3;
 
 type Output = Result<(Vec<u8>, bool), Error>;
+
+struct Capture {
+    maybe_init: Option<InitCapture>,
+}
+
+impl GraphicsCaptureApiHandler for Capture {
+    // The type of flags used to get the values from the settings
+    type Flags = (SyncQueue<AsyncBitStream>, (u32, u32), u32, u32);
+
+    // The type of error that can be returned from `CaptureControl` and `start`
+    // functions.
+    type Error = Error;
+
+    // Function that will be called to create a new instance. The flags can be
+    // passed from settings.
+    fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        let (queue, resolution, frame_rate, bitrate) = ctx.flags;
+        let init = InitCapture::new(
+            ctx.device,
+            ctx.device_context,
+            queue,
+            resolution,
+            frame_rate,
+            bitrate,
+        )?;
+        Ok(Self {
+            maybe_init: Some(init),
+        })
+    }
+
+    // Called every time a new frame is available.
+    fn on_frame_arrived(
+        &mut self,
+        frame: &mut Frame,
+        _capture_control: InternalCaptureControl,
+    ) -> Result<(), Self::Error> {
+        self.maybe_init.as_mut().unwrap().on_frame_arrived(frame)
+    }
+
+    // Called when the capture item (usually a window) is closed.
+    fn on_closed(&mut self) -> Result<(), Self::Error> {
+        self.maybe_init.take();
+        Ok(())
+    }
+}
+
+struct InitCapture {
+    downscaler: Downscaler,
+    downscaled: DownscaleOutput,
+    encoder: Encoder,
+    queue: SyncQueue<AsyncBitStream>,
+    frame_rate_limiter: FrameRateLimiter,
+    start_instant: Instant,
+    prev_instant: Instant,
+    frame_index: usize,
+}
+
+impl InitCapture {
+    pub fn new(
+        device: ID3D11Device,
+        device_context: ID3D11DeviceContext,
+        queue: SyncQueue<AsyncBitStream>,
+        resolution: (u32, u32),
+        frame_rate: u32,
+        bitrate: u32,
+    ) -> Result<Self, Error> {
+        let encoder = Encoder::new(&device, resolution, frame_rate, bitrate)?;
+        let downscaler = Downscaler::new(device, device_context)?;
+        Ok(Self {
+            encoder,
+            downscaled: downscaler.create_output(DXGI_FORMAT_B8G8R8A8_UNORM, resolution)?,
+            downscaler,
+            queue,
+            frame_rate_limiter: FrameRateLimiter::new(frame_rate),
+            start_instant: Instant::now(),
+            prev_instant: Instant::now(),
+            frame_index: 0,
+        })
+    }
+
+    pub fn on_frame_arrived(&mut self, frame: &mut Frame) -> Result<(), Error> {
+        let Self {
+            downscaler,
+            downscaled,
+            encoder,
+            queue,
+            frame_rate_limiter,
+            start_instant,
+            prev_instant,
+            frame_index,
+        } = self;
+        downscaler.downscale(frame.as_raw_texture(), &downscaled)?;
+        let output_buffer = if *frame_index < NUM_BUFFERS {
+            encoder.create_output_buffer()?
+        } else {
+            queue.pop()?
+        };
+        encoder.encode(
+            *frame_index,
+            NVencBufferFormat::ARGB,
+            downscaled.texture(),
+            &output_buffer,
+        )?;
+        queue.push(output_buffer)?;
+        let now = Instant::now();
+        debug!(
+            "Frame {frame_index} captured {:?} after previous frame ({:?})",
+            now - *start_instant,
+            now - *prev_instant
+        );
+        *prev_instant = now;
+        *frame_index += 1;
+        frame_rate_limiter.tick();
+        Ok(())
+    }
+}
 
 /// The returned H.264 video stream has a resolution of at most `resolution` pixels
 /// and a frame-rate of roughly `frame_rate` FPS.
@@ -38,65 +165,13 @@ pub fn capture(
     let (width, height) = resolution;
     info!("Creating capture targeting {width}x{height}, {frame_rate} FPS, {bitrate} bit/s ");
 
-    let monitor = Monitor::primary()?;
-    let mut duplication = DxgiDuplicationApi::new(monitor)?;
-    let downscaler = Downscaler::new(
-        duplication.device().clone(),
-        duplication.device_context().clone(),
-    )?;
-    let downscaled = downscaler.create_output(DXGI_FORMAT_B8G8R8A8_UNORM, resolution)?;
-    let (init_sender, init_receiver) = mpsc::sync_channel(1);
-    let (encoder_queue, reader_queue) = SyncQueue::new(NUM_BUFFERS);
     let (output_sender, output_receiver) = mpsc::sync_channel(2);
-    let encoder_thread_handle = std::thread::spawn(move || -> Result<(), Error> {
-        // Using a one-shot channel as workaround for Encoder not being Send
-        // to send an init error to the main thread.
-        let mut encoder = match Encoder::new(duplication.device(), resolution, frame_rate, bitrate)
-        {
-            Ok(encoder) => {
-                init_sender.send(Ok(()))?;
-                encoder
-            }
-            Err(err) => {
-                init_sender.send(Err(err))?;
-                return Ok(());
-            }
-        };
-        let mut queue = encoder_queue;
-        let mut frame_rate_limiter = FrameRateLimiter::new(frame_rate);
-        let start_instant = Instant::now();
-        let mut prev_instant = Instant::now();
-        for i in 0.. {
-            frame_rate_limiter.tick();
-            let frame = duplication.acquire_next_frame(u32::MAX)?;
-            downscaler.downscale(frame.texture(), &downscaled)?;
-            let output_buffer = if i < NUM_BUFFERS {
-                encoder.create_output_buffer()?
-            } else {
-                queue.pop()?
-            };
-            encoder.encode(
-                i,
-                NVencBufferFormat::ARGB,
-                downscaled.texture(),
-                &output_buffer,
-            )?;
-            queue.push(output_buffer)?;
-            let now = Instant::now();
-            debug!(
-                "Frame {i} captured {:?} after previous frame ({:?})",
-                now - start_instant,
-                now - prev_instant
-            );
-            prev_instant = now;
-        }
-        Ok(())
-    });
+    let (encoder_queue, reader_queue) = SyncQueue::new(NUM_BUFFERS);
     let reader_thread_handle = std::thread::spawn(move || -> Result<(), Error> {
         let mut queue = reader_queue;
         let mut next = |i| {
             let output_buffer = queue.pop()?;
-            let lock = output_buffer.try_lock()?;
+            let lock = AsyncBitStream::try_lock(&output_buffer)?;
             let picture_type = lock.picture_type();
             if picture_type == NVencPicType::UNKNOWN {
                 warn!("Unknown NVENC picture type generated.");
@@ -113,7 +188,32 @@ pub fn capture(
         }
         Ok(())
     });
-    init_receiver.recv()??;
+    let encoder_thread_handle = std::thread::spawn(move || -> Result<(), Error> {
+        let monitor = Monitor::primary()?;
+        let item: windows_capture::settings::GraphicsCaptureItemType = monitor.try_into()?;
+        let settings = Settings::new(
+            // Item to capture
+            item,
+            // Capture cursor settings
+            CursorCaptureSettings::WithCursor,
+            // Draw border settings
+            DrawBorderSettings::Default,
+            // Secondary window settings, if you want to include secondary windows in the capture
+            SecondaryWindowSettings::Default,
+            // Minimum interval between eligible updates. This limits the update rate but does not
+            // guarantee a constant frame rate. Default leaves the Windows setting unchanged.
+            MinimumUpdateIntervalSettings::Custom(Duration::ZERO),
+            // Dirty region settings
+            DirtyRegionSettings::ReportOnly,
+            // The desired color format for the captured frame.
+            // BGRA8 is the fastest because it is the default color of Windows desktop surfaces.
+            ColorFormat::Bgra8,
+            // Additional flags for the capture settings that will be passed to the user-defined `new` function.
+            (encoder_queue, resolution, frame_rate, bitrate),
+        );
+        Capture::start(settings)?;
+        Ok(())
+    });
     Ok(Iter {
         encoder_thread_handle: Some(encoder_thread_handle),
         reader_thread_handle: Some(reader_thread_handle),
@@ -131,6 +231,11 @@ impl Iterator for Iter {
     type Item = Output;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.encoder_thread_handle.as_ref().unwrap().is_finished()
+            || self.reader_thread_handle.as_ref().unwrap().is_finished()
+        {
+            return None;
+        }
         self.receiver.as_mut().unwrap().recv().ok()
     }
 }
