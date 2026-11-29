@@ -109,7 +109,10 @@ impl InitCapture {
             downscaled: downscaler.create_output(DXGI_FORMAT_B8G8R8A8_UNORM, resolution)?,
             downscaler,
             queue,
-            frame_rate_limiter: FrameRateLimiter::new(frame_rate),
+            // The framerate limiter prevents the framerate from going above its target framerate,
+            // which in practice means that the target framerate is not actually reached.
+            // Settings its target framerate slightly higher prevents this.
+            frame_rate_limiter: FrameRateLimiter::new((frame_rate as f64 * 1.05) as _),
             start_instant: Instant::now(),
             prev_instant: Instant::now(),
             frame_index: 0,
@@ -127,6 +130,9 @@ impl InitCapture {
             prev_instant,
             frame_index,
         } = self;
+        if frame_rate_limiter.should_skip() {
+            return Ok(());
+        }
         downscaler.downscale(frame.as_raw_texture(), &downscaled)?;
         let output_buffer = if *frame_index < NUM_BUFFERS {
             encoder.create_output_buffer()?
@@ -142,19 +148,22 @@ impl InitCapture {
         queue.push(output_buffer)?;
         let now = Instant::now();
         debug!(
-            "Frame {frame_index} captured {:?} after previous frame ({:?})",
+            "Frame {frame_index} captured at {:?} ({:?} since previous frame)",
             now - *start_instant,
             now - *prev_instant
         );
         *prev_instant = now;
         *frame_index += 1;
-        frame_rate_limiter.tick();
         Ok(())
     }
 }
 
 /// The returned H.264 video stream has a resolution of at most `resolution` pixels
 /// and a frame-rate of roughly `frame_rate` FPS.
+/// No frame interpolation is performed to keep latency minimal.
+///
+/// Note that frames are usually only be generated when something changes on-screen.
+/// Keep this in mind when measuring FPS.
 ///
 /// Each frame consists of the encoded bytes and a boolean indicating if the frame is a keyframe.
 pub fn capture(
@@ -197,7 +206,7 @@ pub fn capture(
             // Capture cursor settings
             CursorCaptureSettings::WithCursor,
             // Draw border settings
-            DrawBorderSettings::Default,
+            DrawBorderSettings::WithoutBorder,
             // Secondary window settings, if you want to include secondary windows in the capture
             SecondaryWindowSettings::Default,
             // Minimum interval between eligible updates. This limits the update rate but does not

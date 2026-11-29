@@ -1,8 +1,7 @@
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fps_ticker::Fps;
-use tracing::debug;
 
 // Adapted from the gcd crate
 pub const fn gcd(a: u32, b: u32) -> u32 {
@@ -48,44 +47,35 @@ impl<T> SyncQueue<T> {
 }
 
 pub struct FrameRateLimiter {
-    target_frame_rate: u32,
-    sleep_duration: Duration,
+    target_frame_duration: Duration,
+    deadline: Instant,
     fps: Fps,
 }
 
 impl FrameRateLimiter {
     pub fn new(target_frame_rate: u32) -> Self {
         Self {
-            target_frame_rate,
-            sleep_duration: Duration::ZERO,
+            target_frame_duration: Duration::from_secs(1) / target_frame_rate,
+            deadline: Instant::now(),
             fps: Fps::default(),
         }
     }
 
-    /// Sleeps for an adaptive amount of time if the frame rate is higher than the target frame rate.
-    pub fn tick(&mut self) {
+    #[must_use]
+    pub fn should_skip(&mut self) -> bool {
+        let now = Instant::now();
         self.fps.tick();
         let frame_rate = self.fps.avg();
-        debug!(
-            "FPS: {:.1}, sleep duration: {:?}",
-            frame_rate, self.sleep_duration
-        );
-        let target_frame_rate = self.target_frame_rate as f64;
-        // Make small adjustments when the framerate is at most 10% higher than the target,
-        // otherwise use large steps.
-        let step_size = if frame_rate >= target_frame_rate && frame_rate < target_frame_rate * 1.1 {
-            Duration::from_micros(10)
-        } else {
-            Duration::from_micros(100)
-        };
-        if frame_rate > target_frame_rate {
-            self.sleep_duration += step_size;
-            std::thread::sleep(self.sleep_duration);
-        } else if self.sleep_duration < step_size {
-            // Ensure sleep duration does not go below zero
-            self.sleep_duration = Duration::ZERO;
-        } else if self.sleep_duration > Duration::ZERO {
-            self.sleep_duration -= step_size;
+        if frame_rate == 0.0 {
+            return false;
         }
+        let frame_duration = Duration::from_secs_f64(1.0 / frame_rate);
+        if now + frame_duration > self.deadline {
+            self.deadline = Instant::max(now, self.deadline) + self.target_frame_duration;
+            return false;
+        }
+        // It is estimated that the next frame will arrive before the deadline,
+        // so skip the current frame.
+        true
     }
 }
