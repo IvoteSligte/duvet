@@ -1,8 +1,15 @@
-use nvenc::sys::result::{AsyncNVencError, NVencError};
+use nvenc::sys::result::AsyncNVencError;
 use windows_capture::capture::CaptureControlError;
 use windows_capture::capture::GraphicsCaptureApiError;
 
 use std::sync::mpsc::{RecvError, SendError};
+
+pub use nvenc::sys::result::NVencError;
+pub use windows::{Win32::Foundation::WIN32_ERROR, core::Error as WindowsError};
+pub use windows_capture::{
+    capture::{CaptureControlError as ControlError, GraphicsCaptureApiError as WgcError},
+    monitor::Error as MonitorError,
+};
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -22,10 +29,10 @@ pub enum Error {
     ChannelDisconnected,
 
     #[error(transparent)]
-    Wgc(GraphicsCaptureApiError<!>),
+    Wgc(GraphicsCaptureApiError<Nothing>),
 
     #[error("Error encountered while controlling capture")]
-    CaptureControl(CaptureControlError<!>),
+    CaptureControl(CaptureControlError<Nothing>),
 
     #[error(transparent)]
     Monitor(#[from] windows_capture::monitor::Error),
@@ -90,5 +97,16 @@ impl From<CaptureControlError<Error>> for Error {
             StoppedHandlerError(err) => return err,
             GraphicsCaptureApiError(err) => return err.into(),
         })
+    }
+}
+
+/// Helper used by [Error] because a generic parameter that implements \
+/// [Debug](std::fmt::Debug) and [Display](std::fmt::Display) is needed.
+#[derive(Debug)]
+pub struct Nothing;
+
+impl std::fmt::Display for Nothing {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("nothing")
     }
 }

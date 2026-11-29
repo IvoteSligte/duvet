@@ -23,10 +23,10 @@ use util::{FrameRateLimiter, SyncQueue};
 
 mod downscaler;
 mod encoder;
-mod error;
+pub mod error;
 mod util;
 
-pub use error::Error;
+pub use error::{Error, MonitorError};
 
 // TODO: modify windows_capture to use FramePool::CreateFreeStanding
 
@@ -158,11 +158,14 @@ impl InitCapture {
     }
 }
 
+/// Captures the primary monitor as H.264 video, resized to `resolution`,
+/// with frame-rate reduced to `frame_rate`, and a constant bitrate of `bitrate` bits per second.
+///
 /// The returned H.264 video stream has a resolution of at most `resolution` pixels
 /// and a frame-rate of roughly `frame_rate` FPS.
 /// No frame interpolation is performed to keep latency minimal.
 ///
-/// Note that frames are usually only be generated when something changes on-screen.
+/// Note that frames are usually only generated when something changes on-screen.
 /// Keep this in mind when measuring FPS.
 ///
 /// Each frame consists of the encoded bytes and a boolean indicating if the frame is a keyframe.
@@ -273,13 +276,15 @@ fn join_thread<T>(handle: thread::JoinHandle<T>) -> T {
     }
 }
 
+/// Information about the captured screen.
 pub struct ScreenInfo {
     pub width: u32,
     pub height: u32,
     pub frame_rate: u32,
 }
 
-pub fn screen_info() -> Result<ScreenInfo, Error> {
+/// Returns information about the monitor that [capture] captures.
+pub fn screen_info() -> Result<ScreenInfo, MonitorError> {
     let monitor = Monitor::primary()?;
     Ok(ScreenInfo {
         width: monitor.width()?,
