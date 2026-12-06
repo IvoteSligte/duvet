@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-nvenc = { git = "https://github.com/IvoteSligte/nvenc.git", version = "0.2.2" }
+nvenc = { git = "https://github.com/IvoteSligte/nvenc.git", version = "0.2.3" }
 thiserror = "2.0.21"
 windows = {
   version = "0.62.2",

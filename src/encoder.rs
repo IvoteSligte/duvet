@@ -45,6 +45,8 @@ impl Encoder {
         )?;
         config.preset_cfg.rc_params.rate_control_mode = NVencParamsRcMode::CBR;
         config.preset_cfg.rc_params.average_bit_rate = average_bitrate;
+        // VBV buffer size slightly larger than 1 frame for minimum frame size variation.
+        config.preset_cfg.rc_params.vbv_buffer_size = average_bitrate * 11 / 10 / frame_rate;
         config.preset_cfg.gop_len = 0xffffffff;
         config.preset_cfg.frame_interval_p = 1;
 
@@ -84,7 +86,9 @@ impl Encoder {
             self.inner
                 .register_resource_dx11(input_texture, NVencBufferFormat::ARGB, 0)?;
         // TODO: provide an option for the user to manually insert IDRs instead of doing it automatically every second
-        let flags = match frame_index % self.frame_rate as usize {
+        // TODO: provide an alternate option for specifying the IDR insertion rate
+        // Forces an IDR every minute.
+        let flags = match frame_index % (60 * self.frame_rate as usize) {
             0 => NVencPicFlags::FORCE_IDR,
             _ => NVencPicFlags::empty(),
         };
